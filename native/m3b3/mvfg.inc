@@ -29,6 +29,8 @@ struct fg_push
     uint32_t seq, ntimes;
     float t0, t1, t;
     uint32_t half_, hud_mask, stale; /* stale: bit 0 = no new motion (a menu), bit 1 = this frame starts a camera cut */
+    uint32_t rw, rh, dw, dh;
+    float sx, sy, near_z;
 };
 /* the fixed HUD rectangles (minimap, compass) shown from the nearer real frame while the shader sees that overlay up;
  * /data/ps5-fg-nohudmask turns it off */
@@ -582,6 +584,29 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     ps5vk_ps5_set_raw_view(g_mv_views[1], words[1]);
     if (gens < 1 || gens > 2)
         gens = 1;
+    /* Extract live render dimensions (DRS-aware) from the motion-vector RDNA2 image descriptor */
+    uint32_t rw = (((words[0][2] & 0x3fffu) << 2) | (words[0][1] >> 30)) + 1u;
+    uint32_t rh = ((words[0][2] >> 14) & 0x3fffu) + 1u;
+    if (rw < 640u || rw > FG_RW || rh < 360u || rh > FG_RH)
+    {
+        rw = FG_RW;
+        rh = FG_RH;
+    }
+    /* Extract live camera near plane in metres from upscaler input +0x40 (low 32 bits of in[8]) */
+    float near_z = 0.05f;
+    {
+        const uint32_t nb = (uint32_t)(in[8] & 0xffffffffu);
+        float cand = 0.0f;
+        memcpy(&cand, &nb, sizeof(cand));
+        if (cand >= 0.005f && cand <= 5.0f)
+            near_z = cand;
+    }
+    uint32_t lw[FG_LEVELS + 1], lh[FG_LEVELS + 1];
+    for (int l = 0; l <= FG_LEVELS; l++)
+    {
+        lw[l] = l == 0 ? rw : (lw[l - 1] + 1u) / 2u;
+        lh[l] = l == 0 ? rh : (lh[l - 1] + 1u) / 2u;
+    }
     fg_push pc = {};
     pc.seq = (uint32_t)seq;
     pc.ntimes = gens;
@@ -590,6 +615,11 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     /* bit 1 = the display buffers are 10-bit (HDR): the input images hold packed 2:10:10:10 words */
     /* bit 4 = the HUD boxes always on (/data/ps5-fg-hudalways): pass 7's minimap / compass check is skipped */
     pc.hud_mask = (g_fg_hud_mask ? 1u : 0u) | (g_fg_hdr ? 2u : 0u) | (g_fg_hud_always ? 16u : 0u);
+    pc.rw = rw;
+    pc.rh = rh;
+    pc.sx = (float)FG_OW / (float)rw;
+    pc.sy = (float)FG_OH / (float)rh;
+    pc.near_z = near_z;
     /* did the game run its upscaler (new motion) since the last block? */
     const uint64_t calls = g_mv_calls;
     const uint64_t new_calls = calls - g_fg_calls_seen;
@@ -603,22 +633,36 @@ static bool mvfg_record(VkCommandBuffer cmd, uint64_t seq, uint32_t gens, uint32
     g_fg_cuts_seen = cuts;
     g_fg_cut_blocks += cut;
     pc.stale = (stale ? 1u : 0u) | (cut ? 2u : 0u);
-    fg_dispatch(cmd, 0, g_fg_set_snap, pc, FG_RW, FG_RH); /* frame seq+1's motion + depth into its slot */
+    fg_dispatch(cmd, 0, g_fg_set_snap, pc, rw, rh); /* frame seq+1's motion + depth into its slot */
     const bool can = g_fg_last_seq == seq - 1 && count >= 1;
     g_fg_last_seq = seq;
     g_fg_blocks++;
     if (!can)
         return false;
-    fg_dispatch(cmd, 1, g_fg_set_prep, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, FG_RW, FG_RH);
-    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, FG_RW, FG_RH);
+    fg_dispatch(cmd, 1, g_fg_set_prep, pc, rw, rh);
+    fg_dispatch(cmd, 2, g_fg_set_scatter, pc, rw, rh);
+    fg_dispatch(cmd, 3, g_fg_set_scatter2, pc, rw, rh);
     for (uint32_t h = 0; h < gens; h++)
     {
         for (int l = 0; l < FG_LEVELS; l++)
-            fg_dispatch(cmd, 4, g_fg_set_down[h][l], pc, g_fg_lvl_w[l + 1], g_fg_lvl_h[l + 1]);
+        {
+            pc.rw = lw[l];
+            pc.rh = lh[l];
+            pc.dw = lw[l + 1];
+            pc.dh = lh[l + 1];
+            fg_dispatch(cmd, 4, g_fg_set_down[h][l], pc, lw[l + 1], lh[l + 1]);
+        }
         for (int l = FG_LEVELS - 1; l >= 0; l--)
-            fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, g_fg_lvl_w[l], g_fg_lvl_h[l]);
+        {
+            pc.rw = lw[l];
+            pc.rh = lh[l];
+            pc.dw = lw[l + 1];
+            pc.dh = lh[l + 1];
+            fg_dispatch(cmd, 5, g_fg_set_up[h][l], pc, lw[l], lh[l]);
+        }
     }
+    pc.rw = rw; /* #22: passes 4/5 reuse rw/rh as level sizes; the resolves (and #27's pass 7) get the render size */
+    pc.rh = rh;
     /* pass 7: one invocation on the first resolve's set (its frames A and B) -> tags.tag[3] for both resolves */
     if ((pc.hud_mask & 17u) == 1u)
         fg_dispatch(cmd, 7, g_fg_set_resolve[count % 3][0][target & 1], pc, 1, 1);
