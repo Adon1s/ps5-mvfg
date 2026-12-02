@@ -43,7 +43,10 @@ static volatile uint64_t g_mv_calls = 0;
 static uint32_t g_mv_words[3][8]; /* motion, depth, colour */
 static uint64_t g_mv_desc_ptr[3];
 static uint64_t g_mv_in[22];
-static float g_mv_scale[2] = {0.0f, 0.0f}; /* fallback upscaler [b+0x90], [b+0x94] render scale */
+/* fallback upscaler [b+0x90] render scale (both axes), [b+0x94] output scale: the upscaler's init sizes its input
+ * from +0x90 and its output from +0x94 (0x62e8040); equal unless the game's own temporal upscaler is on (TAA2U:
+ * patches.inc, "Game upscaler") */
+static float g_mv_scale[2] = {0.0f, 0.0f};
 
 /* camera cuts (HANDOFF item 55): the apply resets its history when inputs +0x3d is set, or when the field of view
  * (+0x48) moved more than the upscaler's threshold (+0xa4) from the last frame's (+0xa0) - 0x62eae60+0x65..0xa9.
@@ -190,8 +193,8 @@ static void mv_render_dims(const uint32_t words[3][8], uint32_t *rw_out, uint32_
     const uint32_t desc_h = ((words[0][2] >> 14) & 0x3fffu) + 1u;
     uint32_t rw = (desc_w >= 640u && desc_w <= 2560u) ? desc_w : 2560u;
     uint32_t rh = (desc_h >= 360u && desc_h <= 1440u) ? desc_h : 1440u;
-    const float sx = g_mv_scale[0], sy = g_mv_scale[1];
-    if (sx >= 0.25f && sx <= 0.70f && sy >= 0.25f && sy <= 0.70f)
+    const float sx = g_mv_scale[0], sy = g_mv_scale[0]; /* +0x90 is the render scale for both axes */
+    if (sx >= 0.25f && sx <= 0.70f)
     {
         const uint32_t sw = ((uint32_t)(3840.0f * sx + 0.5f)) & ~3u;
         const uint32_t sh = ((uint32_t)(2160.0f * sy + 0.5f)) & ~3u;
@@ -207,8 +210,9 @@ static void mv_render_dims(const uint32_t words[3][8], uint32_t *rw_out, uint32_
         s_last_rh = rh;
         s_last_dw = desc_w;
         s_last_dh = desc_h;
-        flog("/data/ps5-worker.txt", "mvview: render dims %ux%u (desc %ux%u, scale %.4f x %.4f)\n", rw, rh, desc_w,
-             desc_h, (double)sx, (double)sy);
+        flog("/data/ps5-worker.txt", "mvview: render dims %ux%u (desc %ux%u, render scale %.4f, output scale %.4f%s)\n",
+             rw, rh, desc_w, desc_h, (double)sx, (double)g_mv_scale[1],
+             g_mv_scale[1] > sx + 0.001f ? ": the game's TAA2U upsamples" : "");
     }
     *rw_out = rw;
     *rh_out = rh;

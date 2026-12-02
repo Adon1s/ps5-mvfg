@@ -61,7 +61,8 @@ enum
     IT_OVERLAY, /* game patches */
     IT_BLUR,
     IT_SKIPINTRO,
-    IT_RES, /* the game's render resolution (next launch, native/one/patches.inc) */
+    IT_RES,     /* the game's render resolution (next launch, native/one/patches.inc) */
+    IT_UPSCALE, /* the game's own temporal upscaler TAA2U: its output size (next launch, native/one/patches.inc) */
     IT_XML, /* -> the players' own XML patches */
     IT_COUNT
 };
@@ -149,8 +150,10 @@ static const md_item MD_IT[IT_COUNT] = {
     {"≈", "Motion blur", 2, {"ON", "OFF"}, "OFF: no blur smearing the generated frames.\nApplies at the next launch."},
     {"⇥", "Skip intro logos", 2, {"OFF", "ON"},
      "Skips the logo movie at startup (ZiZc3’s patch).\nApplies at the next launch."},
-    {"▦", "Render resolution", 4, {"QUALITY 1440P", "BALANCED 1260P", "FAST 1188P", "PERF 1116P"},
+    {"▦", "Render resolution", 5, {"QUALITY 1440P", "BALANCED 1260P", "FAST 1188P", "PERF 1116P", "LOW 1008P"},
      "The game’s render resolution, upscaled to 4K: lower is\nfaster (GPU headroom). Applies at the next launch."},
+    {"▣", "Game upscaler", 3, {"OFF", "TAA2U 1440P", "TAA2U 4K"},
+     "The game’s own temporal upscaler (TAA2U), off in stock.\nNeeds a lower render resolution. Next launch."},
     {"◈", "Your XML patches", 0, {},
      "Your own patches in the PS Patch System's XML format,\nfrom /data/ps5-fg-patches/ or its xml_prospero folder."},
 };
@@ -223,7 +226,7 @@ static void md_page_set(int page, const int *ids, int n, const md_state &s)
 static void md_build_pages(const md_state &s)
 {
     static const int MAIN[] = {IT_PRESET, IT_MODE, IT_GEN, IT_RCAS, IT_COLOR, IT_TUNING, IT_PATCHES};
-    static const int PATCHES[] = {IT_RES, IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_XML};
+    static const int PATCHES[] = {IT_RES, IT_UPSCALE, IT_OVERLAY, IT_BLUR, IT_SKIPINTRO, IT_XML};
     const int gen = s.v[IT_GEN];
     int tuning[MD_MAX_ITEMS], n = 0;
     tuning[n++] = IT_HUD;

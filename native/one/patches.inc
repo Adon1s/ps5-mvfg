@@ -165,8 +165,20 @@ static void gp_list_presets(void) {
  *   3 PERF:             52% (1984x1116, 31/60 + a hair: 0x3f044674) - not 50 % / 1080p: there the game puts its
  *                       1080p HUD target on the motion vectors' memory (2026-12-02 captures: 23-25 % garbage with the
  *                       HUD up, 0 % without it; 1116p: 0 %), and frame generation drops to the real frames
+ *   4 LOW:              47% (1792x1008, 28/60 + a hair: 0x3eeef34d) - meant for the game upscaler below
  * Patches both TAA2U::Update (0x62eadc0, 18 B, base PS5 / fallback) and PSSR::GetRenderDimensions
- * (0x62e6bc5, 11 B, PS5 Pro when PSSR stays on), only when the site holds original bytes or an earlier scale patch. */
+ * (0x62e6bc5, 11 B, PS5 Pro when PSSR stays on), only when the site holds original bytes or an earlier scale patch.
+ *
+ * The game upscaler (Adon1s, 2026-12-02): the fallback upscaler's update writes TWO scales, [obj+0x90] = render and
+ * [obj+0x94] = output (its init 0x62e8040 sizes the input from +0x90 and the output from +0x94). It loads the shader
+ * "TAA2" when the two sizes are equal and "TAA2U" - temporal upsampling, history at the output size, jitter sequence
+ * 8 x (out/in)^2 - when they differ (0x62e8126). The stock game and every scale patch write one value to both
+ * (stock: 2/3 = 0x3f2aaaab, the constant at 0x9c7b9ec), so the game never upsamples temporally: it anti-aliases at
+ * the render size and the post-processing stretches to 4K in one frame. Writing a larger output scale switches
+ * TAA2U on: render 1792x1008 -> 1440p ran at the same real FPS as 1080p on a base PS5 (35.6 vs 35.5, frame
+ * generation on); 1080p -> 4K costs ~3 ms. The output-size targets come from the
+ * game's own heap (4K output fitted next to frame generation's -1 GiB on a base PS5). The 18-byte site takes both
+ * scales as one 64-bit store: mov rax, imm64 / mov [rdi+0x90], rax / ret. */
 #define GP_TAA2U_RES_RVA 0x62eadc0u
 #define GP_PSSR_RES_RVA 0x62e6bc5u
 static const uint8_t GP_TAA2U_ORIG[18] = {0xc4, 0xe2, 0x79, 0x18, 0x05, 0x23, 0x0c, 0x99, 0x03,
@@ -179,12 +191,31 @@ struct gp_res_profile {
     uint32_t scale_bits; /* IEEE-754 float32 bits */
     uint32_t w, h;
 };
-static const struct gp_res_profile GP_RES_PROFILES[4] = {
+#define GP_RES_NPROFILES 5
+static const struct gp_res_profile GP_RES_PROFILES[GP_RES_NPROFILES] = {
     {"quality", "Quality (67%, 2560x1440)", 0u, 2560u, 1440u},
     {"balanced", "Balanced (58%, 2240x1260)", 0x3f155785u /* (35 + 0.002) / 60 */, 2240u, 1260u},
     {"fast", "Fast (55%, 2112x1188)", 0x3f0ccccdu /* 0.55f */, 2112u, 1188u},
     {"perf", "Perf (52%, 1984x1116)", 0x3f044674u /* (31 + 0.002) / 60 */, 1984u, 1116u},
+    {"low", "Low (47%, 1792x1008)", 0x3eeef34du /* (28 + 0.002) / 60 */, 1792u, 1008u},
 };
+#define GP_SCALE_STOCK 0x3f2aaaabu /* 2/3: the game's own scale (both render and output) */
+#define GP_SCALE_4K 0x3f800000u    /* 1.0 */
+/* the game upscaler's output: 0 off (stock: output = render), else the output scale's float bits */
+static uint32_t gp_upscale_want(void) {
+    struct stat st;
+    if (stat("/data/ps5-fg-upscale-4k", &st) == 0)
+        return GP_SCALE_4K;
+    if (stat("/data/ps5-fg-upscale-1440", &st) == 0)
+        return GP_SCALE_STOCK;
+    return 0;
+}
+/* the TAA2U site with both scales in one store: 48 b8 <render f32> <output f32> / 48 89 87 90 00 00 00 / c3 */
+static const uint8_t GP_SPLIT_HEAD[2] = {0x48, 0xb8};
+static const uint8_t GP_SPLIT_TAIL[8] = {0x48, 0x89, 0x87, 0x90, 0x00, 0x00, 0x00, 0xc3};
+static int gp_is_split(const uint8_t *cur) {
+    return memcmp(cur, GP_SPLIT_HEAD, 2) == 0 && memcmp(cur + 10, GP_SPLIT_TAIL, 8) == 0;
+}
 /* a test size: /data/ps5-fg-profile-s<NN> (NN 27..40) renders at NN/60 of 4K - the steps that keep both sides a
  * multiple of 4 (31: 1984x1116, 32: 2048x1152). Returned as GP_RES_CUSTOM + NN; checked before the menu's rows. */
 #define GP_RES_CUSTOM 100
@@ -196,6 +227,8 @@ static int gp_res_profile_want(void) {
         if (stat(p, &st) == 0)
             return GP_RES_CUSTOM + nn;
     }
+    if (stat("/data/ps5-fg-profile-low", &st) == 0)
+        return 4;
     if (stat("/data/ps5-fg-profile-perf", &st) == 0)
         return 3;
     if (stat("/data/ps5-fg-profile-fast", &st) == 0)
@@ -222,7 +255,8 @@ static int gp_apply_res_site(pid_t pid, uintptr_t base, uint32_t rva, const uint
         return 0;
     }
     const int is_orig = memcmp(cur, orig, len) == 0;
-    const int is_scaled = cur[0] == 0xb8 && memcmp(cur + 5, tail, len - 5) == 0;
+    const int is_scaled = (cur[0] == 0xb8 && memcmp(cur + 5, tail, len - 5) == 0) ||
+                          (len == sizeof(GP_TAA2U_ORIG) && gp_is_split(cur)); /* the game upscaler's form */
     if (!is_orig && !is_scaled) {
         out("game patches: profile %s (%#x): SKIPPED (bytes differ: %02x %02x %02x %02x)\n", label, rva, cur[0],
             cur[1], cur[2], cur[3]);
@@ -235,7 +269,42 @@ static int gp_apply_res_site(pid_t pid, uintptr_t base, uint32_t rva, const uint
     out("game patches: profile %s (%#x): applied\n", label, rva);
     return 1;
 }
-static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int *applied, char *done, size_t done_sz) {
+/* the game upscaler: both scales into TAA2U::Update (only over the original bytes or an earlier scale patch) */
+static int gp_apply_split(pid_t pid, uintptr_t base, uint32_t render_bits, uint32_t out_bits) {
+    const size_t len = sizeof(GP_TAA2U_ORIG);
+    uint8_t cur[18], patch[18], rb[18];
+    memcpy(patch, GP_SPLIT_HEAD, 2);
+    for (int i = 0; i < 4; i++) {
+        patch[2 + i] = (uint8_t)((render_bits >> (8 * i)) & 0xffu); /* [rdi+0x90]: the render scale */
+        patch[6 + i] = (uint8_t)((out_bits >> (8 * i)) & 0xffu);    /* [rdi+0x94]: the output scale */
+    }
+    memcpy(patch + 10, GP_SPLIT_TAIL, 8);
+    if (rd(pid, base + GP_TAA2U_RES_RVA, cur, len) != 0) {
+        out("game patches: game upscaler (%#x): unreadable\n", GP_TAA2U_RES_RVA);
+        return 0;
+    }
+    if (memcmp(cur, patch, len) == 0) {
+        out("game patches: game upscaler (%#x): already in place\n", GP_TAA2U_RES_RVA);
+        return 0;
+    }
+    const int is_orig = memcmp(cur, GP_TAA2U_ORIG, len) == 0;
+    const int is_scaled = (cur[0] == 0xb8 && memcmp(cur + 5, GP_TAA2U_TAIL, len - 5) == 0) || gp_is_split(cur);
+    if (!is_orig && !is_scaled) {
+        out("game patches: game upscaler (%#x): SKIPPED (bytes differ: %02x %02x %02x %02x - another resolution "
+            "patch?)\n", GP_TAA2U_RES_RVA, cur[0], cur[1], cur[2], cur[3]);
+        return 0;
+    }
+    if (wr(pid, base + GP_TAA2U_RES_RVA, patch, len) != 0 || rd(pid, base + GP_TAA2U_RES_RVA, rb, len) != 0 ||
+        memcmp(rb, patch, len) != 0) {
+        out("game patches: game upscaler (%#x): FAILED to write\n", GP_TAA2U_RES_RVA);
+        return 0;
+    }
+    out("game patches: game upscaler (%#x): applied\n", GP_TAA2U_RES_RVA);
+    return 1;
+}
+/* prof: the render profile (0 = the game's own 1440p); up: the game upscaler's output scale (0 = off) */
+static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, uint32_t up, int *applied, char *done,
+                                 size_t done_sz) {
     struct gp_res_profile custom;
     char custom_id[16], custom_name[48];
     const struct gp_res_profile *p;
@@ -248,21 +317,34 @@ static void gp_apply_res_profile(pid_t pid, uintptr_t base, int prof, int *appli
         snprintf(custom_name, sizeof(custom_name), "Test (%d/60, %ux%u)", nn, custom.w, custom.h);
         custom.id = custom_id, custom.name = custom_name;
         p = &custom;
-    } else if (prof <= 0 || prof >= 4) {
+    } else if (prof < 0 || prof >= GP_RES_NPROFILES || (prof == 0 && !up)) {
         return;
     } else {
         p = &GP_RES_PROFILES[prof];
     }
-    out("game patches: render profile %s\n", p->name);
+    const uint32_t render_bits = prof == 0 ? GP_SCALE_STOCK : p->scale_bits;
+    float render_f, up_f;
+    memcpy(&render_f, &render_bits, 4);
+    memcpy(&up_f, &up, 4);
+    /* TAA2U needs an output larger than the render size, and a render resolution below the game's own (QUALITY + 4K
+     * would be 1440p -> 4K: untested, and history targets at 4K) */
+    const int split = up != 0 && prof != 0 && up_f > render_f;
+    out("game patches: render profile %s%s\n", p->name,
+        !up ? "" : split ? (up == GP_SCALE_4K ? ", game upscaler TAA2U -> 3840x2160" : ", game upscaler TAA2U -> 2560x1440")
+                         : ", game upscaler: needs a lower render resolution than QUALITY and its output - left off");
     int ok = 0;
-    ok += gp_apply_res_site(pid, base, GP_TAA2U_RES_RVA, GP_TAA2U_ORIG, GP_TAA2U_TAIL, sizeof(GP_TAA2U_ORIG),
-                            p->scale_bits, "TAA2U");
-    ok += gp_apply_res_site(pid, base, GP_PSSR_RES_RVA, GP_PSSR_RES_ORIG, GP_PSSR_RES_TAIL, sizeof(GP_PSSR_RES_ORIG),
-                            p->scale_bits, "PSSR");
+    if (split)
+        ok += gp_apply_split(pid, base, render_bits, up);
+    else if (prof != 0)
+        ok += gp_apply_res_site(pid, base, GP_TAA2U_RES_RVA, GP_TAA2U_ORIG, GP_TAA2U_TAIL, sizeof(GP_TAA2U_ORIG),
+                                p->scale_bits, "TAA2U");
+    if (prof != 0) /* PSSR (PS5 Pro, when it stays on) has its own upscaler: the render size only */
+        ok += gp_apply_res_site(pid, base, GP_PSSR_RES_RVA, GP_PSSR_RES_ORIG, GP_PSSR_RES_TAIL,
+                                sizeof(GP_PSSR_RES_ORIG), p->scale_bits, "PSSR");
     if (ok > 0) {
         (*applied)++;
-        char tag[32];
-        snprintf(tag, sizeof(tag), "profile-%s", p->id);
+        char tag[48];
+        snprintf(tag, sizeof(tag), "profile-%s%s", p->id, !split ? "" : up == GP_SCALE_4K ? "+upscale-4k" : "+upscale-1440");
         if (strlen(done) + strlen(tag) + 3 < done_sz)
             snprintf(done + strlen(done), done_sz - strlen(done), "%s%s", done[0] ? ", " : "", tag);
     }
@@ -364,7 +446,8 @@ int one_patch_game(int pid) {
     said = 1;
     const int restore = pssr == GP_PSSR_RESTORE;
     const int res_prof = gp_res_profile_want();
-    if (!n && !restore && !res_prof && !up_want) {
+    const uint32_t upscale = gp_upscale_want(); /* the game upscaler's output scale, 0 = off */
+    if (!n && !restore && !res_prof && !upscale && !up_want) {
         out("game patches: none switched on\n");
         up_write_list();
         return 1;
@@ -372,7 +455,7 @@ int one_patch_game(int pid) {
     uint8_t cur[64];
     if (rd((pid_t)pid, base + GP_PSSR_STUB, cur, 16) != 0) /* readable yet? (the code; the patches' sites are in it) */
         return 0;
-    if (res_prof && rd((pid_t)pid, base + GP_TAA2U_RES_RVA, cur, sizeof(GP_TAA2U_ORIG)) != 0)
+    if ((res_prof || upscale) && rd((pid_t)pid, base + GP_TAA2U_RES_RVA, cur, sizeof(GP_TAA2U_ORIG)) != 0)
         return 0;
     for (int i = 0; i < GP_COUNT; i++)
         if (want[i] && rd((pid_t)pid, base + GP_PATCHES[i].lines[0].addr - GP_BASE, cur, GP_PATCHES[i].lines[0].len) != 0)
@@ -418,8 +501,13 @@ int one_patch_game(int pid) {
     }
     if (restore)
         gp_pssr_restore((pid_t)pid, base);
-    if (res_prof)
-        gp_apply_res_profile((pid_t)pid, base, res_prof, &applied, done, sizeof(done));
+    if (res_prof || upscale) {
+        const int before = applied;
+        if (upscale && pssr_live)
+            out("game patches: game upscaler: PSSR stays on here - TAA2U left off (it would only take memory)\n");
+        gp_apply_res_profile((pid_t)pid, base, res_prof, pssr_live ? 0u : upscale, &applied, done, sizeof(done));
+        up_res_owned = applied > before; /* the players' own XML lines may not change these sites now */
+    }
     up_apply((pid_t)pid, base, want);
     if (stopped)
         for (int i = 0; i < 10; i++) {

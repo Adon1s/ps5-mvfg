@@ -152,8 +152,10 @@ each showing only the rows that apply now:
   120 Hz output in one row; the frame rate applies at the next launch), Generator, Sharpness (RCAS), Color & contrast.
 - **Tuning:** HUD (`DETECT` / `ALWAYS` / `SOFT`), Scene changes (menus, pauses and camera cuts: `REAL` / `BLEND`),
   Character guard, LSFG flow scale and LSFG in HDR (with LSFG), and **Save as preset**.
-- **Game patches:** Render resolution (`QUALITY 1440P` stock / `BALANCED 1260P` / `FAST 1188P` / `PERF 1116P`, next
-  launch), Overlay (`STATS`, the game's own FPS counter, or both), Motion blur, Skip intro logos, Your XML patches.
+- **Game patches:** Render resolution (`QUALITY 1440P` stock / `BALANCED 1260P` / `FAST 1188P` / `PERF 1116P` /
+  `LOW 1008P`, next launch), **Game upscaler** (`OFF` / `TAA2U 1440P` / `TAA2U 4K`: the game's own temporal upscaler,
+  which the stock game never switches on - see below), Overlay (`STATS`, the game's own FPS counter, or both), Motion
+  blur, Skip intro logos, Your XML patches.
 
 **Presets** set the frame-generation and picture rows together (Mode, Generator, Sharpness, Color, Motion blur, HUD,
 Scene changes, Character guard, LSFG flow scale), never the overlay, skip intro or your XML patches. Four are built in
@@ -187,14 +189,25 @@ duty. The sensors are read by the auto-launcher's process, the way PrefBar (X1NO
 game process may not call them. No GPU-usage reading is exposed, so the GPU clock is shown.
 
 **Game patches without the PS Patch System** (the menu's Mode row and **Game patches** page): frame rate (Mode:
-UNLOCKED / 40 LOCK / FULL), 120 Hz output (Mode), the render resolution (`/data/ps5-fg-profile-balanced|fast|perf`:
-60 / 55 / 50 % of 4K instead of the game's 67 %, the display buffers stay 4K; sites from HSgod's fps unlocker and
-LPZ Framegen, GPL-3.0), motion blur, the game's FPS counter, skip intro logos (ZiZc3's patch), GPU memory -1 GiB (no menu row: on by itself on a base PS5, and on a Pro that keeps PSSR) and the close game fix
+UNLOCKED / 40 LOCK / FULL), 120 Hz output (Mode), the render resolution (`/data/ps5-fg-profile-balanced|fast|perf|low`:
+58 / 55 / 52 / 47 % of 4K instead of the game's 67 %, the display buffers stay 4K; sites from HSgod's fps unlocker and
+LPZ Framegen, GPL-3.0), the game upscaler (`/data/ps5-fg-upscale-1440|4k`), motion blur, the game's FPS counter, skip intro logos (ZiZc3's patch), GPU memory -1 GiB (no menu row: on by itself on a base PS5, and on a Pro that keeps PSSR) and the close game fix
 (Eizovoid's patch: no hang / CE-108255-1 closing after a save; on by default since v0.7, `/data/ps5-fg-patch-closefix-off`
 turns it off). The payload applies
 the ones switched on (`/data/ps5-fg-patch-<id>`) the moment the game starts, before its game check, with the same bytes
 as `patches/PPSA38500.xml` (`native/one/game_patches.h`, written by `patches/make_xml.py`) and only where the game still
 holds the original bytes; a patch the PS Patch System already applied is left alone. They apply at the next launch.
+
+**Game upscaler (TAA2U):** the game's upscaler update writes two scales, render (`+0x90`) and output (`+0x94`). Its
+setup loads the shader `TAA2` when the two sizes are equal and `TAA2U` - temporal upsampling: history at the output
+size, a longer jitter sequence - when they differ. The stock game writes 2/3 to both (and so does every resolution
+patch), so on a base PS5 the game never upsamples over time: it anti-aliases at the render size and stretches the
+picture to 4K in one frame. `TAA2U 1440P` writes an output scale of 2/3 next to the render scale you picked, which
+switches TAA2U on. Measured on a base PS5 (12.40, FSR3 x2 at 120 Hz, the same spot, real FPS): 1080p plain 35.5 / 35.8;
+`LOW 1008P` + `TAA2U 1440P` 35.6 / 35.8. `TAA2U 4K` costs about 3 ms more and is for 4K screens. It needs a render
+resolution below
+`QUALITY 1440P` (with QUALITY it stays off), and it stays off on a PS5 Pro that keeps PSSR.
+
 **120 Hz output: FORCED** makes the call the PS Patch System's "120 Hz forced" makes (`sceVideoOutConfigureOutput`
 with request 15), from the module before it measures the refresh. Tested on a PS5 Pro, 13.00, without the PS Patch
 System loaded: frame-rate unlock + 120 Hz forced gave the full 40 -> 120 (2 generated frames per real one at 119.9 Hz).

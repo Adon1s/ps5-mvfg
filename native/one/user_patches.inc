@@ -75,6 +75,12 @@ static const struct {
 static int up_overlaps(uint32_t a, uint32_t alen, uint32_t b, uint32_t blen) {
     return a < b + blen && b < a + alen;
 }
+/* the render-scale sites (patches.inc: TAA2U::Update 18 B, PSSR::GetRenderDimensions 11 B): kept only when the menu's
+ * render resolution or game upscaler was applied this launch (patches.inc sets up_res_owned before up_apply) */
+static const struct {
+    uint32_t va, len;
+} UP_RES_SITES[] = {{0x62eadc0u, 18u}, {0x62e6bc5u, 11u}};
+static int up_res_owned;
 
 /* the game's code is the build these addresses are for: every fingerprint region but the PSSR check (which the PSSR
  * switch, a backport or the PS Patch System change). The host test has no game code: it sets up_test_gate instead. */
@@ -370,6 +376,11 @@ static void up_apply(pid_t pid, uintptr_t base, const int *gp_want) {
             for (size_t s = 0; s < sizeof(UP_KEEP) / sizeof(UP_KEEP[0]) && !u->why[0]; s++)
                 if (up_overlaps(va, l.len, UP_KEEP[s].va, UP_KEEP[s].len))
                     snprintf(u->why, sizeof(u->why), "line %d (%#x) would change %s", line + 1, l.addr, UP_KEEP[s].what);
+            for (size_t s = 0; up_res_owned && s < sizeof(UP_RES_SITES) / sizeof(UP_RES_SITES[0]) && !u->why[0]; s++)
+                if (up_overlaps(va, l.len, UP_RES_SITES[s].va, UP_RES_SITES[s].len))
+                    snprintf(u->why, sizeof(u->why),
+                             "line %d (%#x) would change the render resolution / game upscaler set in the menu", line + 1,
+                             l.addr);
             for (int i = 0; i < GP_COUNT && !u->why[0]; i++)
                 for (uint32_t j = 0; gp_want[i] && j < GP_PATCHES[i].nlines && !u->why[0]; j++)
                     if (up_overlaps(l.addr, l.len, GP_PATCHES[i].lines[j].addr, GP_PATCHES[i].lines[j].len))
